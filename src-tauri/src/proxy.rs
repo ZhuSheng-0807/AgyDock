@@ -6,8 +6,10 @@ use std::fs;
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::Command;
+#[cfg(not(windows))]
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -1350,6 +1352,112 @@ fn spawn_gemini_exit_watcher(exe_path: String, generation: u64) {
     });
 }
 
+pub struct HiddenCommandOutput {
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.chars().any(|c| matches!(c, ' ' | '\t' | '\n' | '\x0b' | '"')) {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut slashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => slashes += 1,
+            '"' => {
+                for _ in 0..(slashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                slashes = 0;
+            }
+            _ => {
+                for _ in 0..slashes {
+                    out.push('\\');
+                }
+                slashes = 0;
+                out.push(ch);
+            }
+        }
+    }
+    for _ in 0..(slashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+fn build_windows_command_line(exe: &Path, args: &[&str]) -> String {
+    let mut cmd = quote_windows_arg(&exe.to_string_lossy());
+    for arg in args {
+        cmd.push(' ');
+        cmd.push_str(&quote_windows_arg(arg));
+    }
+    cmd
+}
+
+#[cfg(any(windows, test))]
+fn build_windows_env_block(
+    base_env: &[(String, String)],
+    overrides: &[(String, String)],
+) -> Vec<u16> {
+    use std::ffi::OsStr;
+    #[cfg(windows)]
+    use std::os::windows::ffi::OsStrExt;
+
+    let mut merged: Vec<(String, String)> = Vec::with_capacity(base_env.len() + overrides.len());
+    let mut seen: HashMap<String, usize> = HashMap::new();
+
+    for (k, v) in base_env {
+        if k.is_empty() || k.contains('\0') || v.contains('\0') {
+            continue;
+        }
+        let upper = k.to_ascii_uppercase();
+        if let Some(&idx) = seen.get(&upper) {
+            merged[idx] = (k.clone(), v.clone());
+        } else {
+            seen.insert(upper, merged.len());
+            merged.push((k.clone(), v.clone()));
+        }
+    }
+
+    for (k, v) in overrides {
+        if k.is_empty() || k.contains('\0') || v.contains('\0') {
+            continue;
+        }
+        let upper = k.to_ascii_uppercase();
+        if let Some(&idx) = seen.get(&upper) {
+            merged[idx].1 = v.clone();
+        } else {
+            seen.insert(upper, merged.len());
+            merged.push((k.clone(), v.clone()));
+        }
+    }
+
+    merged.sort_by(|a, b| a.0.to_ascii_uppercase().cmp(&b.0.to_ascii_uppercase()));
+
+    let mut block = Vec::new();
+    for (k, v) in merged {
+        let entry = format!("{k}={v}");
+        #[cfg(windows)]
+        {
+            block.extend(OsStr::new(&entry).encode_wide());
+        }
+        #[cfg(not(windows))]
+        {
+            block.extend(OsStr::new(&entry).to_string_lossy().encode_utf16());
+        }
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
 #[cfg(windows)]
 mod win_native {
     use super::*;
@@ -2115,6 +2223,429 @@ mod win_native {
         query_tcp_table(AF_INET6 as u32, pid_filter, true, &mut out);
         out
     }
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        n_length: u32,
+        lp_security_descriptor: *mut core::ffi::c_void,
+        b_inherit_handle: i32,
+    }
+
+    #[repr(C)]
+    struct StartupInfoW {
+        cb: u32,
+        lp_reserved: *mut u16,
+        lp_desktop: *mut u16,
+        lp_title: *mut u16,
+        dw_x: u32,
+        dw_y: u32,
+        dw_x_size: u32,
+        dw_y_size: u32,
+        dw_x_count_chars: u32,
+        dw_y_count_chars: u32,
+        dw_fill_attribute: u32,
+        dw_flags: u32,
+        w_show_window: u16,
+        cb_reserved2: u16,
+        lp_reserved2: *mut u8,
+        h_std_input: *mut core::ffi::c_void,
+        h_std_output: *mut core::ffi::c_void,
+        h_std_error: *mut core::ffi::c_void,
+    }
+
+    #[repr(C)]
+    struct ProcessInformation {
+        h_process: *mut core::ffi::c_void,
+        h_thread: *mut core::ffi::c_void,
+        dw_process_id: u32,
+        dw_thread_id: u32,
+    }
+
+    #[repr(C)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn CreateDesktopW(
+            lpsz_desktop: *const u16,
+            lpsz_device: *const u16,
+            p_devmode: *const core::ffi::c_void,
+            dw_flags: u32,
+            dw_desired_access: u32,
+            lpsa: *const core::ffi::c_void,
+        ) -> *mut core::ffi::c_void;
+        fn CloseDesktop(h_desktop: *mut core::ffi::c_void) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(
+            lp_job_attributes: *const core::ffi::c_void,
+            lp_name: *const u16,
+        ) -> *mut core::ffi::c_void;
+        fn SetInformationJobObject(
+            h_job: *mut core::ffi::c_void,
+            job_object_information_class: u32,
+            lp_job_object_information: *const core::ffi::c_void,
+            cb_job_object_information_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(
+            h_job: *mut core::ffi::c_void,
+            h_process: *mut core::ffi::c_void,
+        ) -> i32;
+        fn CreatePipe(
+            h_read_pipe: *mut *mut core::ffi::c_void,
+            h_write_pipe: *mut *mut core::ffi::c_void,
+            lp_pipe_attributes: *const SecurityAttributes,
+            n_size: u32,
+        ) -> i32;
+        fn SetHandleInformation(
+            h_object: *mut core::ffi::c_void,
+            dw_mask: u32,
+            dw_flags: u32,
+        ) -> i32;
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *const SecurityAttributes,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: *mut core::ffi::c_void,
+        ) -> *mut core::ffi::c_void;
+        fn CreateProcessW(
+            lp_application_name: *const u16,
+            lp_command_line: *mut u16,
+            lp_process_attributes: *const core::ffi::c_void,
+            lp_thread_attributes: *const core::ffi::c_void,
+            b_inherit_handles: i32,
+            dw_creation_flags: u32,
+            lp_environment: *const core::ffi::c_void,
+            lp_current_directory: *const u16,
+            lp_startup_info: *const StartupInfoW,
+            lp_process_information: *mut ProcessInformation,
+        ) -> i32;
+        fn ResumeThread(h_thread: *mut core::ffi::c_void) -> u32;
+        fn WaitForSingleObject(h_handle: *mut core::ffi::c_void, dw_milliseconds: u32) -> u32;
+        fn GetExitCodeProcess(h_process: *mut core::ffi::c_void, lp_exit_code: *mut u32) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    static HIDDEN_DESK_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(Some(0)).collect()
+    }
+
+    struct RawHandleGuard(*mut core::ffi::c_void);
+    impl RawHandleGuard {
+        fn is_valid(&self) -> bool {
+            !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE
+        }
+        fn as_raw(&self) -> *mut core::ffi::c_void {
+            self.0
+        }
+        fn close_now(&mut self) {
+            if self.is_valid() {
+                unsafe { CloseHandle(self.0) };
+                self.0 = std::ptr::null_mut();
+            }
+        }
+    }
+    impl Drop for RawHandleGuard {
+        fn drop(&mut self) {
+            self.close_now();
+        }
+    }
+
+    struct DesktopGuard(*mut core::ffi::c_void);
+    impl Drop for DesktopGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                for _ in 0..10 {
+                    if unsafe { CloseDesktop(self.0) } != 0 {
+                        self.0 = std::ptr::null_mut();
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(15));
+                }
+                self.0 = std::ptr::null_mut();
+            }
+        }
+    }
+
+    fn open_nul_inheritable(access: u32) -> Result<RawHandleGuard, String> {
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+        const OPEN_EXISTING: u32 = 3;
+        let nul_w = to_wide_null("NUL");
+        let sa = SecurityAttributes {
+            n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+            lp_security_descriptor: std::ptr::null_mut(),
+            b_inherit_handle: 1,
+        };
+        let h = unsafe {
+            CreateFileW(
+                nul_w.as_ptr(),
+                access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                &sa,
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if h.is_null() || h == INVALID_HANDLE_VALUE {
+            Err(format!("无法打开 NUL 句柄 (Win32 错误 {})", unsafe {
+                GetLastError()
+            }))
+        } else {
+            Ok(RawHandleGuard(h))
+        }
+    }
+
+    fn create_child_write_pipe() -> Result<(fs::File, RawHandleGuard), String> {
+        use std::os::windows::io::FromRawHandle;
+        const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+        let sa = SecurityAttributes {
+            n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+            lp_security_descriptor: std::ptr::null_mut(),
+            b_inherit_handle: 1,
+        };
+        let mut read_h: *mut core::ffi::c_void = std::ptr::null_mut();
+        let mut write_h: *mut core::ffi::c_void = std::ptr::null_mut();
+        if unsafe { CreatePipe(&mut read_h, &mut write_h, &sa, 0) } == 0 {
+            return Err(format!("创建子进程管道失败 (Win32 错误 {})", unsafe {
+                GetLastError()
+            }));
+        }
+        unsafe {
+            SetHandleInformation(read_h, HANDLE_FLAG_INHERIT, 0);
+        }
+        let read_file = unsafe { fs::File::from_raw_handle(read_h as _) };
+        Ok((read_file, RawHandleGuard(write_h)))
+    }
+
+    /// 在隔离的隐藏 Win32 桌面 (`CreateDesktopW`) + Job Object (`KILL_ON_JOB_CLOSE`) 中静默执行 CLI。
+    ///
+    /// 即使目标 CLI 内部再次拉起 MCP 服务器或孙子控制台进程（如 `uvx.exe` / `python.exe` / `node.exe` / `git.exe`），
+    /// 整个进程树都会继承该不可见桌面并在结束/超时时随 Job Object 一起清理，绝不会在用户桌面闪现黑窗口。
+    pub fn run_isolated_hidden_command(
+        exe: &Path,
+        args: &[&str],
+        cwd: Option<&Path>,
+        env_overrides: &[(String, String)],
+        timeout: Duration,
+        capture_stdout: bool,
+        max_capture_bytes: usize,
+    ) -> Result<HiddenCommandOutput, String> {
+        const DESKTOP_ALL_ACCESS: u32 = 0x01FF;
+        const JOB_OBJECT_EXTENDED_LIMIT_INFO: u32 = 9;
+        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const STARTF_USESHOWWINDOW: u32 = 0x0000_0001;
+        const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
+        const SW_HIDE: u16 = 0;
+        const CREATE_SUSPENDED: u32 = 0x0000_0004;
+        const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+        const WAIT_OBJECT_0: u32 = 0;
+
+        // 1. 创建隐藏桌面（失败时退化为普通 CREATE_NO_WINDOW + SW_HIDE）
+        let seq = HIDDEN_DESK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let desk_name = format!("AgyDock_Silent_{}_{}", std::process::id(), seq);
+        let desk_name_w = to_wide_null(&desk_name);
+        let h_desk = unsafe {
+            CreateDesktopW(
+                desk_name_w.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                DESKTOP_ALL_ACCESS,
+                std::ptr::null(),
+            )
+        };
+        let _desktop_guard = DesktopGuard(h_desk);
+        let desktop_spec_w = if !h_desk.is_null() {
+            Some(to_wide_null(&format!("WinSta0\\{desk_name}")))
+        } else {
+            None
+        };
+
+        // 2. 创建 Job Object，退出/超时关闭句柄时自动终止整棵子进程树（防止残留 MCP 子进程）
+        let mut job_guard = RawHandleGuard(unsafe {
+            CreateJobObjectW(std::ptr::null(), std::ptr::null())
+        });
+        if job_guard.is_valid() {
+            let mut info: JobObjectExtendedLimitInformation = unsafe { std::mem::zeroed() };
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            unsafe {
+                SetInformationJobObject(
+                    job_guard.as_raw(),
+                    JOB_OBJECT_EXTENDED_LIMIT_INFO,
+                    (&info as *const JobObjectExtendedLimitInformation).cast(),
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                );
+            }
+        }
+
+        // 3. 准备标准句柄（stdin=NUL，stderr=管道，stdout=按需管道或 NUL）
+        let mut stdin_guard = open_nul_inheritable(GENERIC_READ)?;
+        let (stdout_read_file, mut stdout_write_guard) = if capture_stdout {
+            let (r, w) = create_child_write_pipe()?;
+            (Some(r), w)
+        } else {
+            (None, open_nul_inheritable(GENERIC_WRITE)?)
+        };
+        let (stderr_read_file, mut stderr_write_guard) = create_child_write_pipe()?;
+
+        // 4. 构造命令行、工作目录与环境块
+        let app_w = to_wide_null(&exe.to_string_lossy());
+        let mut cmd_w = to_wide_null(&build_windows_command_line(exe, args));
+        let cwd_w = cwd.map(|p| to_wide_null(&p.to_string_lossy()));
+        let env_block = if !env_overrides.is_empty() {
+            let base: Vec<(String, String)> = std::env::vars_os()
+                .map(|(k, v)| (k.to_string_lossy().to_string(), v.to_string_lossy().to_string()))
+                .collect();
+            Some(build_windows_env_block(&base, env_overrides))
+        } else {
+            None
+        };
+
+        let mut si: StartupInfoW = unsafe { std::mem::zeroed() };
+        si.cb = std::mem::size_of::<StartupInfoW>() as u32;
+        si.lp_desktop = desktop_spec_w
+            .as_ref()
+            .map(|v| v.as_ptr() as *mut u16)
+            .unwrap_or(std::ptr::null_mut());
+        si.dw_flags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
+        si.w_show_window = SW_HIDE;
+        si.h_std_input = stdin_guard.as_raw();
+        si.h_std_output = stdout_write_guard.as_raw();
+        si.h_std_error = stderr_write_guard.as_raw();
+
+        let mut pi: ProcessInformation = unsafe { std::mem::zeroed() };
+        let mut creation_flags = CREATE_NO_WINDOW | CREATE_SUSPENDED;
+        if env_block.is_some() {
+            creation_flags |= CREATE_UNICODE_ENVIRONMENT;
+        }
+
+        let created = unsafe {
+            CreateProcessW(
+                app_w.as_ptr(),
+                cmd_w.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+                creation_flags,
+                env_block
+                    .as_ref()
+                    .map(|b| b.as_ptr().cast())
+                    .unwrap_or(std::ptr::null()),
+                cwd_w.as_ref().map(|c| c.as_ptr()).unwrap_or(std::ptr::null()),
+                &si,
+                &mut pi,
+            )
+        };
+
+        // 子进程已复制（或启动失败），立即关闭父进程持有的子端句柄，保证读线程能正常收到 EOF
+        stdin_guard.close_now();
+        stdout_write_guard.close_now();
+        stderr_write_guard.close_now();
+
+        if created == 0 {
+            let err_code = unsafe { GetLastError() };
+            job_guard.close_now();
+            return Err(format!("Win32 CreateProcessW 失败 (错误码 {err_code})"));
+        }
+
+        let mut proc_guard = RawHandleGuard(pi.h_process);
+        let mut thread_guard = RawHandleGuard(pi.h_thread);
+
+        if job_guard.is_valid() {
+            unsafe {
+                AssignProcessToJobObject(job_guard.as_raw(), proc_guard.as_raw());
+            }
+        }
+        unsafe {
+            ResumeThread(thread_guard.as_raw());
+        }
+        thread_guard.close_now();
+
+        let limit = max_capture_bytes as u64;
+        let stdout_handle = stdout_read_file.map(|file| {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = file.take(limit).read_to_end(&mut buf);
+                String::from_utf8_lossy(&buf).to_string()
+            })
+        });
+        let stderr_handle = thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr_read_file.take(limit).read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).to_string()
+        });
+
+        let wait_ms = timeout.as_millis().min(u32::MAX as u128 - 1) as u32;
+        let wait_res = unsafe { WaitForSingleObject(proc_guard.as_raw(), wait_ms) };
+        let (exit_code, timed_out) = if wait_res == WAIT_OBJECT_0 {
+            let mut raw_code: u32 = 0;
+            let got = unsafe { GetExitCodeProcess(proc_guard.as_raw(), &mut raw_code) } != 0;
+            (if got { Some(raw_code as i32) } else { None }, false)
+        } else {
+            unsafe {
+                TerminateProcess(proc_guard.as_raw(), 1);
+                WaitForSingleObject(proc_guard.as_raw(), 500);
+            }
+            (None, true)
+        };
+
+        proc_guard.close_now();
+        // 先关闭 Job Object 终止所有残留子进程/MCP 进程，释放其继承的管道写端，避免读线程阻塞或桌面句柄泄漏
+        job_guard.close_now();
+
+        let stdout = stdout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stderr = stderr_handle.join().unwrap_or_default();
+
+        Ok(HiddenCommandOutput {
+            exit_code,
+            timed_out,
+            stdout,
+            stderr,
+        })
+    }
 }
 
 #[cfg(not(windows))]
@@ -2168,6 +2699,81 @@ mod win_native {
     }
     pub fn get_active_tcp_sockets(_pid_filter: &HashSet<u32>) -> Vec<RawTcpSocket> {
         Vec::new()
+    }
+    pub fn run_isolated_hidden_command(
+        exe: &Path,
+        args: &[&str],
+        cwd: Option<&Path>,
+        env_overrides: &[(String, String)],
+        timeout: Duration,
+        capture_stdout: bool,
+        max_capture_bytes: usize,
+    ) -> Result<HiddenCommandOutput, String> {
+        let mut cmd = Command::new(exe);
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(if capture_stdout {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stderr(Stdio::piped());
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        for (k, v) in env_overrides {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+        let limit = max_capture_bytes as u64;
+        let stdout_handle = child.stdout.take().map(|pipe| {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.take(limit).read_to_end(&mut buf);
+                String::from_utf8_lossy(&buf).to_string()
+            })
+        });
+        let stderr_handle = child.stderr.take().map(|pipe| {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.take(limit).read_to_end(&mut buf);
+                String::from_utf8_lossy(&buf).to_string()
+            })
+        });
+
+        let deadline = Instant::now() + timeout;
+        let mut exit_code = None;
+        let mut timed_out = false;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    exit_code = status.code();
+                    break;
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        timed_out = true;
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(80));
+                }
+                Err(err) => return Err(err.to_string()),
+            }
+        }
+        let stdout = stdout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stderr = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        Ok(HiddenCommandOutput {
+            exit_code,
+            timed_out,
+            stdout,
+            stderr,
+        })
     }
 }
 
@@ -2591,22 +3197,30 @@ pub fn build_bypass_lists(settings: &ProxySettings) -> (String, String, usize) {
     (chromium.join(";"), no_proxy.join(","), custom_count)
 }
 
-fn apply_proxy_env_only(cmd: &mut Command, settings: &ProxySettings, proxy_url: &str) -> String {
+fn build_proxy_env_overrides(
+    settings: &ProxySettings,
+    proxy_url: &str,
+) -> (Vec<(String, String)>, String) {
     let (_, env_no_proxy, _) = build_bypass_lists(settings);
-    for key in [
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-    ] {
-        cmd.env(key, proxy_url);
+    let pairs = vec![
+        ("HTTP_PROXY".to_string(), proxy_url.to_string()),
+        ("HTTPS_PROXY".to_string(), proxy_url.to_string()),
+        ("ALL_PROXY".to_string(), proxy_url.to_string()),
+        ("http_proxy".to_string(), proxy_url.to_string()),
+        ("https_proxy".to_string(), proxy_url.to_string()),
+        ("all_proxy".to_string(), proxy_url.to_string()),
+        ("NO_PROXY".to_string(), env_no_proxy.clone()),
+        ("no_proxy".to_string(), env_no_proxy.clone()),
+        ("NODE_USE_ENV_PROXY".to_string(), "1".to_string()),
+    ];
+    (pairs, env_no_proxy)
+}
+
+fn apply_proxy_env_only(cmd: &mut Command, settings: &ProxySettings, proxy_url: &str) -> String {
+    let (pairs, env_no_proxy) = build_proxy_env_overrides(settings, proxy_url);
+    for (key, value) in pairs {
+        cmd.env(key, value);
     }
-    for key in ["NO_PROXY", "no_proxy"] {
-        cmd.env(key, &env_no_proxy);
-    }
-    cmd.env("NODE_USE_ENV_PROXY", "1");
     env_no_proxy
 }
 
@@ -3260,6 +3874,8 @@ pub fn launch_isolated_cli_tool(
     let mut cmd = if ext_lower == "cmd" || ext_lower == "bat" {
         let mut c = Command::new("cmd.exe");
         c.args(["/C", &launch_exe.to_string_lossy()]);
+        #[cfg(windows)]
+        c.creation_flags(CREATE_NO_WINDOW);
         c
     } else {
         Command::new(&launch_exe)
@@ -3604,20 +4220,17 @@ pub fn test_cli_proxy(settings: &ProxySettings) -> ActionResponse {
         "[..] 正在通过隔离代理 ({proxy_url}) 测试 CLI: \"{cli_trimmed}\" models"
     ));
 
-    let mut cmd = Command::new(cli_path);
-    cmd.arg("models")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(parent) = cli_path.parent() {
-        cmd.current_dir(parent);
-    }
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    apply_proxy_env_only(&mut cmd, settings, &proxy_url);
-
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
+    let (env_overrides, _) = build_proxy_env_overrides(settings, &proxy_url);
+    let run_res = match win_native::run_isolated_hidden_command(
+        cli_path,
+        &["models"],
+        cli_path.parent(),
+        &env_overrides,
+        Duration::from_secs(15),
+        true,
+        65_536,
+    ) {
+        Ok(res) => res,
         Err(err) => {
             let msg = format!("启动 agy.exe 失败: {err}");
             logs.push(format!("[X] {msg}"));
@@ -3632,62 +4245,10 @@ pub fn test_cli_proxy(settings: &ProxySettings) -> ActionResponse {
         }
     };
 
-    let stdout_handle = child.stdout.take().map(|mut pipe| {
-        thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).to_string()
-        })
-    });
-    let stderr_handle = child.stderr.take().map(|mut pipe| {
-        thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).to_string()
-        })
-    });
+    let stdout_text = run_res.stdout;
+    let stderr_text = run_res.stderr;
 
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let mut exit_status = None;
-    let mut timed_out = false;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                exit_status = Some(status);
-                break;
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    timed_out = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break;
-                }
-                thread::sleep(Duration::from_millis(100));
-            }
-            Err(err) => {
-                let msg = format!("等待 CLI 返回失败: {err}");
-                logs.push(format!("[X] {msg}"));
-                return ActionResponse {
-                    ok: false,
-                    need_confirm: false,
-                    process_count: 0,
-                    resolved_port: target_port,
-                    logs,
-                    error: Some(msg),
-                };
-            }
-        }
-    }
-
-    let stdout_text = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr_text = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-
-    if timed_out {
+    if run_res.timed_out {
         let msg = "CLI 连通性测试超时（15 秒），请确认代理节点可用。".to_string();
         logs.push(format!("[X] {msg}"));
         return ActionResponse {
@@ -3700,7 +4261,7 @@ pub fn test_cli_proxy(settings: &ProxySettings) -> ActionResponse {
         };
     }
 
-    let ok = exit_status.map(|s| s.success()).unwrap_or(false);
+    let ok = run_res.exit_code == Some(0);
     let model_lines: Vec<&str> = stdout_text
         .lines()
         .map(str::trim)
@@ -3727,7 +4288,7 @@ pub fn test_cli_proxy(settings: &ProxySettings) -> ActionResponse {
             error: None,
         }
     } else {
-        let code = exit_status.and_then(|s| s.code()).unwrap_or(-1);
+        let code = run_res.exit_code.unwrap_or(-1);
         for line in stderr_text.lines().chain(stdout_text.lines()).take(10) {
             let t = line.trim();
             if !t.is_empty() {
@@ -3804,84 +4365,47 @@ pub fn silent_refresh_token_via_cli(settings: &ProxySettings, force: bool) -> Cl
         }
     }
 
-    let mut cmd = Command::new(&cli_path);
-    cmd.arg("models")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    if let Some(parent) = cli_path.parent() {
-        cmd.current_dir(parent);
-    }
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
     let (port, _, is_listening, _) = resolve_port(settings);
-    if is_listening && port > 0 {
+    let env_overrides = if is_listening && port > 0 {
         let proxy_url = format!("http://{}:{}", settings.proxy_host.trim(), port);
-        apply_proxy_env_only(&mut cmd, settings, &proxy_url);
-    }
+        build_proxy_env_overrides(settings, &proxy_url).0
+    } else {
+        Vec::new()
+    };
 
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
+    let run_res = match win_native::run_isolated_hidden_command(
+        &cli_path,
+        &["models"],
+        cli_path.parent(),
+        &env_overrides,
+        CLI_TIMEOUT,
+        false,
+        8192,
+    ) {
+        Ok(res) => res,
         Err(err) => {
             *last_run = Some((Instant::now(), false));
             return CliRefreshOutcome::Failed(format!("无法启动 agy CLI: {err}"));
         }
     };
 
-    let stderr_handle = child.stderr.take().map(|pipe| {
-        thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.take(8192).read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).to_string()
-        })
-    });
-
-    let deadline = Instant::now() + CLI_TIMEOUT;
-    let mut exit_status = None;
-    let mut timed_out = false;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                exit_status = Some(status);
-                break;
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    timed_out = true;
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break;
-                }
-                thread::sleep(Duration::from_millis(80));
-            }
-            Err(err) => {
-                *last_run = Some((Instant::now(), false));
-                return CliRefreshOutcome::Failed(format!("等待 CLI 返回失败: {err}"));
-            }
-        }
-    }
-
-    let stderr_text = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-
-    if timed_out {
+    if run_res.timed_out {
         *last_run = Some((Instant::now(), false));
         return CliRefreshOutcome::Failed("CLI 自动续期超时 (12s)，请检查代理节点".to_string());
     }
 
-    if exit_status.map(|s| s.success()).unwrap_or(false) {
+    if run_res.exit_code == Some(0) {
         *last_run = Some((Instant::now(), true));
         CliRefreshOutcome::Refreshed
     } else {
         *last_run = Some((Instant::now(), false));
-        let first_err = stderr_text
+        let first_err = run_res
+            .stderr
             .lines()
             .map(str::trim)
             .find(|l| !l.is_empty())
             .map(|l| l.chars().take(90).collect::<String>());
-        let code = exit_status.and_then(|s| s.code()).unwrap_or(-1);
+        let code = run_res.exit_code.unwrap_or(-1);
         let detail = match first_err {
             Some(line) => format!("退出码 {code}: {line}"),
             None => format!("退出码 {code}"),
@@ -4639,5 +5163,63 @@ mod tests {
         assert!(ov.contains("*.cn"));
         assert!(ov.contains("*.internal.corp"));
         assert!(ov.ends_with("<local>"));
+    }
+
+    #[test]
+    fn quotes_windows_command_line_args() {
+        assert_eq!(quote_windows_arg("models"), "models");
+        assert_eq!(
+            quote_windows_arg(r"C:\Program Files\Agy\agy.exe"),
+            r#""C:\Program Files\Agy\agy.exe""#
+        );
+        assert_eq!(
+            quote_windows_arg(r#"a "quoted" path\"#),
+            r#""a \"quoted\" path\\""#
+        );
+        assert_eq!(quote_windows_arg(""), r#""""#);
+    }
+
+    #[test]
+    fn builds_case_insensitive_deduped_windows_env_block() {
+        let base = vec![
+            ("Path".to_string(), r"C:\Windows".to_string()),
+            ("http_proxy".to_string(), "http://old:1".to_string()),
+        ];
+        let overrides = vec![
+            ("HTTP_PROXY".to_string(), "http://127.0.0.1:7897".to_string()),
+            ("http_proxy".to_string(), "http://127.0.0.1:7897".to_string()),
+            ("NODE_USE_ENV_PROXY".to_string(), "1".to_string()),
+        ];
+        let block = build_windows_env_block(&base, &overrides);
+        assert!(block.ends_with(&[0, 0]));
+        let decoded = String::from_utf16_lossy(&block[..block.len() - 2]);
+        let entries: Vec<&str> = decoded.split('\0').collect();
+        assert_eq!(entries.len(), 3);
+        assert!(entries.iter().any(|e| e.eq_ignore_ascii_case("HTTP_PROXY=http://127.0.0.1:7897")));
+        assert!(entries.iter().any(|e| *e == "NODE_USE_ENV_PROXY=1"));
+        assert!(entries.iter().any(|e| *e == r"Path=C:\Windows"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn runs_isolated_hidden_command_and_captures_output_with_env() {
+        let cmd_exe = PathBuf::from(
+            std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".to_string()),
+        );
+        let overrides = vec![("AGYDOCK_HIDDEN_TEST".to_string(), "ok_42".to_string())];
+        let out = win_native::run_isolated_hidden_command(
+            &cmd_exe,
+            &["/C", "echo %AGYDOCK_HIDDEN_TEST% & echo err_line 1>&2"],
+            None,
+            &overrides,
+            Duration::from_secs(5),
+            true,
+            4096,
+        )
+        .expect("hidden command should succeed");
+        assert!(!out.timed_out);
+        assert_eq!(out.exit_code, Some(0));
+        assert!(out.stdout.contains("ok_42"), "stdout was: {:?}", out.stdout);
+        assert!(out.stderr.contains("err_line"), "stderr was: {:?}", out.stderr);
     }
 }
